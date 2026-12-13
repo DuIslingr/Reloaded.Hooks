@@ -80,6 +80,26 @@ namespace Reloaded.Hooks.Tests.X64
         }
 
         [Fact]
+        public void JumpsBackToShortBranchExpandedByRelocation()
+        {
+            // `jecxz` only has an 8 bit displacement, so its copy, placed after the padding, can't reach `skip`
+            // and is expanded into several instructions.
+            var function = AddCode(address => new[]
+            {
+                "use64", $"org {address}",
+                "mov eax, ecx", "add eax, edx", "nop",  // 5 bytes replaced by the foreign hook
+                "jecxz skip",
+                "add eax, 10",
+                "skip:",
+                "add eax, 100",
+                "ret",
+                "times 256 int3"
+            });
+
+            AssertStackedHook(function, 5, (a, b) => a + b + ForeignHookAddition + (a == 0 ? 100 : 110));
+        }
+
+        [Fact]
         public void LeavesJumpBackToEndOfOverwrittenCodeAlone()
         {
             // The foreign hook returns to the first instruction we don't overwrite, skipping `add eax, 10`.

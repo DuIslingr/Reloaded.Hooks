@@ -271,19 +271,45 @@ namespace Reloaded.Hooks.Internal
             var minMax             = Utilities.GetRelativeJumpMinMax(originalJmpTarget, (nint)Math.Max(maxDisplacement, UInt16.MaxValue));
 
             uint[] newOffsets = null;
-            nuint newOriginalPrologue = Utilities.AddCode(estimatedStubSize, minMax.min, minMax.max, 16, address => EncodeStub(remainingInstructions, newAddress, address, out newOffsets));
+            byte[] stub = null;
+            nuint newOriginalPrologue = Utilities.AddCode(estimatedStubSize, minMax.min, minMax.max, 16, address => stub = EncodeStub(remainingInstructions, newAddress, address, out newOffsets));
 
             // Each overwritten instruction maps to its copy in the stub.
             var stubTargets = new Dictionary<nuint, nuint>(remainingInstructions.Count);
+            var unmappedTargets = new HashSet<nuint>();
             for (int x = 0; x < remainingInstructions.Count; x++)
             {
-                if (newOffsets[x] != uint.MaxValue) // Iced rewrote the instruction, so its new offset is not known.
-                    stubTargets[(nuint)remainingInstructions[x].IP] = newOriginalPrologue + newOffsets[x];
+                uint offset = newOffsets[x];
+
+                // Iced reports no offset for an instruction it expanded into several (LOOP/JRCXZ that can't reach
+                // their target). The expansion starts where the previous instruction's copy ends.
+                if (offset == uint.MaxValue)
+                {
+                    if (x == 0)
+                        offset = 0;
+                    else if (newOffsets[x - 1] != uint.MaxValue)
+                        offset = newOffsets[x - 1] + (uint)DecodeLength(stub, newOffsets[x - 1], newOriginalPrologue);
+                }
+
+                if (offset != uint.MaxValue)
+                    stubTargets[(nuint)remainingInstructions[x].IP] = newOriginalPrologue + offset;
+                else
+                    unmappedTargets.Add((nuint)remainingInstructions[x].IP);
             }
 
             // Catch all return addresses in page range.
             var pageRange = new AddressRange(initialSearchPointer, initialSearchPointer + searchLength);
-            var patches   = PatchJumpTargets(pageRange, originalJmpTarget, target => stubTargets.TryGetValue(target, out var newTarget) ? newTarget : (nuint?)null);
+            var patches   = PatchJumpTargets(pageRange, originalJmpTarget, target =>
+            {
+                if (stubTargets.TryGetValue(target, out var newTarget))
+                    return newTarget;
+
+                // Leaving this jump alone would send it into the code the hook overwrites.
+                if (unmappedTargets.Contains(target))
+                    throw new HookException($"Reloaded.Hooks: Cannot redirect a jump back to {target:X} into the relocated copy of the code overwritten by the hook.");
+
+                return null;
+            });
             AddPatches(patch.Patches, patches);
         }
 
@@ -301,6 +327,17 @@ namespace Reloaded.Hooks.Internal
 
             newOffsets = result.NewInstructionOffsets;
             return writer.Bytes.ToArray();
+        }
+
+        /// <summary>
+        /// Returns the length of the instruction at <paramref name="offset"/> in <paramref name="code"/>, which is located at <paramref name="codeAddress"/>.
+        /// </summary>
+        private int DecodeLength(byte[] code, uint offset, nuint codeAddress)
+        {
+            var reader  = new ByteArrayCodeReader(code, (int)offset, code.Length - (int)offset);
+            var decoder = Decoder.Create(_is64Bit ? 64 : 32, reader);
+            decoder.IP  = codeAddress + offset;
+            return decoder.Decode().Length;
         }
 
         /// <summary>
