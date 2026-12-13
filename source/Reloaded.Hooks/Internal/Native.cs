@@ -9,6 +9,28 @@ namespace Reloaded.Hooks.Internal
         [DllImport("kernel32.dll", SetLastError = true), SuppressUnmanagedCodeSecurity]
         internal static extern IntPtr VirtualQuery(IntPtr lpAddress, ref MEMORY_BASIC_INFORMATION lpBuffer, UIntPtr dwLength);
 
+        internal const uint GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT = 0x2;
+        internal const uint GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS = 0x4;
+
+        [DllImport("kernel32.dll", SetLastError = true), SuppressUnmanagedCodeSecurity]
+        internal static extern bool GetModuleHandleExW(uint dwFlags, IntPtr lpModuleName, out IntPtr phModule);
+
+        [DllImport("kernel32.dll", SetLastError = true), SuppressUnmanagedCodeSecurity]
+        internal static extern bool K32GetModuleInformation(IntPtr hProcess, IntPtr hModule, out MODULEINFO lpmodinfo, uint cb);
+
+        [DllImport("kernel32.dll"), SuppressUnmanagedCodeSecurity]
+        internal static extern IntPtr GetCurrentProcess();
+
+        /// <summary>
+        /// Contains the module load address, size, and entry point.
+        /// </summary>
+        internal struct MODULEINFO
+        {
+            public IntPtr lpBaseOfDll;
+            public uint SizeOfImage;
+            public IntPtr EntryPoint;
+        }
+
         /// <summary>
         /// <para>
         /// Contains information about a range of pages in the virtual address space of a process. The VirtualQuery and VirtualQueryEx
