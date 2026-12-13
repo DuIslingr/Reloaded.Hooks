@@ -13,7 +13,7 @@ namespace Reloaded.Hooks.Internal.Testing
         /// </summary>
         public static List<Patch> PatchJumpTargets(FunctionPatcher patcher, AddressRange searchRange, AddressRange jumpTargetRange, nuint newJmpTarget)
         {
-            return patcher.PatchJumpTargets(searchRange, jumpTargetRange.StartPointer, jumpTargetRange, newJmpTarget);
+            return patcher.PatchJumpTargets(searchRange, jumpTargetRange.StartPointer, target => jumpTargetRange.Contains(target) ? newJmpTarget : (nuint?)null);
         }
 
         /// <summary>

@@ -11,6 +11,16 @@ namespace Reloaded.Hooks.Internal
         private nuint _address;
         private byte[] _bytes;
 
+        /// <summary>
+        /// Address the patch is written to.
+        /// </summary>
+        internal nuint Address => _address;
+
+        /// <summary>
+        /// Number of bytes the patch writes.
+        /// </summary>
+        internal int Length => _bytes.Length;
+
         public Patch(nuint address, byte[] bytes)
         {
             _address = address;

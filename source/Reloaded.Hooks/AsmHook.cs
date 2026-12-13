@@ -154,45 +154,63 @@ namespace Reloaded.Hooks
 
             int requiredSizeOfBuffer   = stubEntrySize + stubHookSize + stubOriginalSize + alignmentRequiredBytes + pointerRequiredBytes + exceptionHandlingBytes;
             var minMax                 = Utilities.GetRelativeJumpMinMax(functionAddress, Int32.MaxValue - requiredSizeOfBuffer);
-            var buffer                 = Utilities.FindOrCreateBufferInRange(requiredSizeOfBuffer, minMax.min, minMax.max);
 
-            buffer.ExecuteWithLock(() =>
+            // All stubs are built for a reserved address and then written together.
+            // If they turn out larger than the estimate, they are built again in a larger space.
+            FunctionPatch functionPatch = null;
+            Utilities.AddCode(requiredSizeOfBuffer, minMax.min, minMax.max, codeAlignment, address =>
             {
-                try
+                if (functionPatch == null)
                 {
-                    return MakeAsmHook(asmCode, functionAddress, options, originalFunction, buffer, codeAlignment, jumpBackAddress);
+                    try
+                    {
+                        return MakeAsmHook(asmCode, functionAddress, options, new IcedPatcher(_is64Bit, originalFunction, functionAddress), address, codeAlignment, jumpBackAddress);
+                    }
+                    catch (Exception)
+                    {
+                        // In very exceptional case, we can't re-encode due to another hook, so rewrite as absolute.
+                        var functionPatcher = new FunctionPatcher(_is64Bit);
+                        functionPatch       = functionPatcher.Patch(originalFunction.ToList(), functionAddress);
+                        _otherHookPatches   = functionPatch.Patches;
+                    }
                 }
-                catch (Exception)
-                {
-                    // In very exceptional case, we can't re-encode due to another hook, so rewrite as absolute.
-                    var functionPatcher = new FunctionPatcher(_is64Bit);
-                    var functionPatch   = functionPatcher.Patch(originalFunction.ToList(), functionAddress);
-                    originalFunction    = functionPatch.NewFunction.ToArray();
-                    _otherHookPatches   = functionPatch.Patches;
-                    return MakeAsmHook(asmCode, functionAddress, options, originalFunction, buffer, codeAlignment, jumpBackAddress);
-                }
+
+                return MakeAsmHook(asmCode, functionAddress, options, new IcedPatcher(_is64Bit, functionPatch.NewInstructions, functionAddress), address, codeAlignment, jumpBackAddress);
             });
         }
 
-        private bool MakeAsmHook(byte[] asmCode, nuint functionAddress, AsmHookOptions options, byte[] originalFunction, MemoryBuffer buffer, int codeAlignment, nuint jumpBackAddress)
+        /// <summary>
+        /// Builds the hook stub, the original code stub and the entry stub for execution at <paramref name="address"/>.
+        /// </summary>
+        private byte[] MakeAsmHook(byte[] asmCode, nuint functionAddress, AsmHookOptions options, IcedPatcher patcher, nuint address, int codeAlignment, nuint jumpBackAddress)
         {
-            var patcher = new IcedPatcher(_is64Bit, originalFunction, functionAddress);
+            var bytes = new List<byte>();
+            nuint CurrentAddress() => address + (nuint)bytes.Count;
+            void Align()
+            {
+                while (CurrentAddress() % (nuint)codeAlignment != 0)
+                    bytes.Add(0xCC);
+            }
 
             // Make Hook and Original Stub
-            buffer.SetAlignment(codeAlignment);
-            nuint hookStubAddr = MakeHookStub(buffer, patcher, asmCode, originalFunction.Length, jumpBackAddress, options.Behaviour);
+            Align();
+            nuint hookStubAddr = CurrentAddress();
+            bytes.AddRange(MakeHookStub(patcher, asmCode, hookStubAddr, jumpBackAddress, options.Behaviour));
 
-            buffer.SetAlignment(codeAlignment);
-            nuint originalStubAddr = MakeOriginalStub(buffer, patcher, originalFunction.Length, jumpBackAddress);
+            Align();
+            nuint originalStubAddr = CurrentAddress();
+            bytes.AddRange(patcher.Encode(originalStubAddr, null, jumpBackAddress));
 
             // Make Jump to Entry, Original Stub
-            buffer.SetAlignment(codeAlignment);
-            var currAddress = buffer.Properties.WritePointer;
-            byte[] jmpToOriginal = Utilities.AssembleRelativeJump(currAddress, originalStubAddr, _is64Bit);
-            byte[] jmpToHook = Utilities.AssembleRelativeJump(currAddress, hookStubAddr, _is64Bit);
+            Align();
+            nuint entryStubAddr = CurrentAddress();
+            byte[] jmpToOriginal = Utilities.AssembleRelativeJump(entryStubAddr, originalStubAddr, _is64Bit);
+            byte[] jmpToHook = Utilities.AssembleRelativeJump(entryStubAddr, hookStubAddr, _is64Bit);
 
-            // Make Entry Stub
-            nuint entryStubAddr = buffer.Add(jmpToHook, codeAlignment);
+            // Make Entry Stub, with room for either jump.
+            bytes.AddRange(jmpToHook);
+            for (int x = jmpToHook.Length; x < jmpToOriginal.Length; x++)
+                bytes.Add(0xCC);
 
             // Make Disable/Enable
             _disableHookPatch = new Patch(entryStubAddr, jmpToOriginal);
@@ -204,46 +222,26 @@ namespace Reloaded.Hooks
                 : Utilities.AssembleAbsoluteJump(entryStubAddr, _is64Bit).ToList();
             Utilities.FillArrayUntilSize<byte>(jumpOpcodes, 0x90, options.hookLength);
             _activateHookPatch = new Patch(functionAddress, jumpOpcodes.ToArray());
-            return true;
+            return bytes.ToArray();
         }
 
-        private nuint MakeHookStub(MemoryBuffer buffer, IcedPatcher patcher, byte[] asmCode, int originalCodeLength, nuint jumpBackAddress, AsmHookBehaviour behaviour)
+        private byte[] MakeHookStub(IcedPatcher patcher, byte[] asmCode, nuint stubAddress, nuint jumpBackAddress, AsmHookBehaviour behaviour)
         {
-            var bytes        = new List<byte>(asmCode.Length + originalCodeLength);
-           
+            // The jump back is encoded together with the code before it, so that any data Iced adds goes after the jump.
             switch (behaviour)
             {
                 case AsmHookBehaviour.ExecuteFirst:
-                    bytes.AddRange(asmCode);
-                    bytes.AddRange(patcher.EncodeForNewAddress(buffer.Properties.WritePointer + (nuint)bytes.Count));
-                    break;
+                    return asmCode.Concat(patcher.Encode(stubAddress + (nuint)asmCode.Length, null, jumpBackAddress)).ToArray();
 
                 case AsmHookBehaviour.ExecuteAfter:
-                    bytes.AddRange(patcher.EncodeForNewAddress(buffer.Properties.WritePointer + (nuint)bytes.Count));
-                    bytes.AddRange(asmCode);
-                    break;
+                    return patcher.Encode(stubAddress, asmCode, jumpBackAddress);
 
                 case AsmHookBehaviour.DoNotExecuteOriginal:
-                    bytes.AddRange(asmCode);
-                    break;
+                    return asmCode.Concat(IcedPatcher.EncodeJump(_is64Bit, stubAddress + (nuint)asmCode.Length, jumpBackAddress)).ToArray();
 
                 default:
                     throw new ArgumentOutOfRangeException(nameof(behaviour), behaviour, null);
             }
-
-            var jmpBackBytes = Utilities.AssembleRelativeJump(buffer.Properties.WritePointer + (nuint)bytes.Count, jumpBackAddress, _is64Bit);
-            bytes.AddRange(jmpBackBytes);
-            return buffer.Add(bytes.ToArray(), 1); // Buffer is pre-aligned
-        }
-
-        private nuint MakeOriginalStub(MemoryBuffer buffer, IcedPatcher patcher, int originalCodeLength, nuint jumpBackAddress)
-        {
-            var bytes         = new List<byte>(originalCodeLength);
-            bytes.AddRange(patcher.EncodeForNewAddress(buffer.Properties.WritePointer));
-
-            var jmpBackBytes = Utilities.AssembleRelativeJump(buffer.Properties.WritePointer + (nuint)bytes.Count, jumpBackAddress, _is64Bit);
-            bytes.AddRange(jmpBackBytes);
-            return buffer.Add(bytes.ToArray(), 1); // Buffer is pre-aligned
         }
 
         /* User Functionality */

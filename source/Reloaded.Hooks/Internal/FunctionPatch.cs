@@ -1,4 +1,5 @@
 ﻿using System.Collections.Generic;
+using Iced.Intel;
 
 namespace Reloaded.Hooks.Internal
 {
@@ -10,6 +11,11 @@ namespace Reloaded.Hooks.Internal
     {
         public   List<byte>  NewFunction { get; private set; }
         public   List<Patch> Patches;
+
+        /// <summary>
+        /// The instructions of <see cref="NewFunction"/>, each with the address it had in the original function.
+        /// </summary>
+        internal List<Instruction> NewInstructions { get; } = new List<Instruction>();
 
         public FunctionPatch()
         {
