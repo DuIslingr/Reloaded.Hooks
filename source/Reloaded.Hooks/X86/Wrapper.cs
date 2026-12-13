@@ -116,8 +116,11 @@ namespace Reloaded.Hooks.X86
                 };
 
                 // Calculate some stack stuff.
-                int fromStackParamBytesTotal = (fromConvention.Cleanup == StackCleanup.Caller) ? (numberOfParameters - fromConvention.SourceRegisters.Length) * 4 : 0;
-                int toStackParamBytesTotal = (toConvention.Cleanup == StackCleanup.Callee) ? (numberOfParameters - toConvention.SourceRegisters.Length) * 4 : 0;
+                // A function with fewer parameters than registers has no stack parameters, not a negative number of them.
+                int fromStackParams = Math.Max(numberOfParameters - fromConvention.SourceRegisters.Length, 0);
+                int toStackParams = Math.Max(numberOfParameters - toConvention.SourceRegisters.Length, 0);
+                int fromStackParamBytesTotal = (fromConvention.Cleanup == StackCleanup.Caller) ? fromStackParams * 4 : 0;
+                int toStackParamBytesTotal = (toConvention.Cleanup == StackCleanup.Callee) ? toStackParams * 4 : 0;
                 int stackCleanupBytesTotal = fromStackParamBytesTotal + fromConvention.ReservedStackSpace;
 
                 // The return register carries the result back to the caller, so it must not be restored.
