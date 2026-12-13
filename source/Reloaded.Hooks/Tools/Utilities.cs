@@ -333,7 +333,18 @@ namespace Reloaded.Hooks.Tools
                 {
                     var buffer  = FindOrCreateBufferInRange(size, minimumAddress, maximumAddress, alignment);
                     var address = buffer.Add(size, alignment);
-                    var bytes   = encode(address);
+                    byte[] bytes;
+                    try
+                    {
+                        bytes = encode(address);
+                    }
+                    catch
+                    {
+                        // Give the space back so failed attempts don't use up the buffer; this does nothing if the
+                        // encoder added something to the buffer after the reservation.
+                        buffer.TrimReservation(address, size, 0);
+                        throw;
+                    }
 
                     if (bytes.Length <= size)
                     {
