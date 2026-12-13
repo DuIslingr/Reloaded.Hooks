@@ -12,17 +12,27 @@ namespace Reloaded.Hooks.Definitions.Internal
         /// </summary>
         public static bool TryGetAttribute<TType, TAttribute>(out TAttribute result) where TAttribute : class
         {
-            result = default;
-            foreach (Attribute attribute in typeof(TType).GetCustomAttributes(false))
-            {
-                if (attribute.GetType() == typeof(TAttribute))
-                {
-                    result = attribute as TAttribute;
-                    return true;
-                }
-            }
+            result = AttributeCache<TType, TAttribute>.Value;
+            return result != null;
+        }
 
-            return false;
+        /// <summary>
+        /// Looks up each attribute of each type once, because GetCustomAttributes creates every attribute of the type on each call.
+        /// </summary>
+        private static class AttributeCache<TType, TAttribute> where TAttribute : class
+        {
+            internal static readonly TAttribute Value = Find();
+
+            private static TAttribute Find()
+            {
+                foreach (Attribute attribute in typeof(TType).GetCustomAttributes(false))
+                {
+                    if (attribute.GetType() == typeof(TAttribute))
+                        return attribute as TAttribute;
+                }
+
+                return null;
+            }
         }
 
         /// <summary>

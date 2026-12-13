@@ -152,15 +152,25 @@ namespace Reloaded.Hooks.Definitions.X64
         /// <summary>
         /// Retrieves a ReloadedFunction from a supplied delegate type.
         /// </summary>
-        public static IFunctionAttribute GetAttribute<TFunction>()
+        public static IFunctionAttribute GetAttribute<TFunction>() => AttributeCache<TFunction>.Value;
+
+        /// <summary>
+        /// Looks up the attribute of each type once.
+        /// </summary>
+        private static class AttributeCache<TFunction>
         {
-            foreach (Attribute attribute in typeof(TFunction).GetCustomAttributes(false))
+            internal static readonly IFunctionAttribute Value = Find();
+
+            private static IFunctionAttribute Find()
             {
-                if (attribute is FunctionAttribute reloadedFunction)
-                    return reloadedFunction;
+                foreach (Attribute attribute in typeof(TFunction).GetCustomAttributes(false))
+                {
+                    if (attribute is FunctionAttribute reloadedFunction)
+                        return reloadedFunction;
+                }
+
+                return new FunctionAttribute(CallingConventions.Microsoft);
             }
-            
-            return new FunctionAttribute(CallingConventions.Microsoft);
         }
 
         /* Override Equals & GetHashCode: ReSharper Generated */
