@@ -24,19 +24,13 @@ namespace Reloaded.Hooks.Tools
     {
         /// <summary>
         /// Assembler is costly to instantiate.
-        /// We statically instantiate it here to avoid multiple instantiations.
+        /// One shared instance is created the first time it is used, so processes that never assemble text don't load it.
         /// </summary>
-        public static Assembler.Assembler Assembler { get; }
+        public static Assembler.Assembler Assembler => _assembler.Value;
 
-        private static object _lock = new object();
+        private static readonly Lazy<Assembler.Assembler> _assembler = new Lazy<Assembler.Assembler>(() => new Assembler.Assembler());
 
-        private static readonly object _bufferLock = new object();
         private static readonly List<MemoryBuffer> _buffers = new List<MemoryBuffer>();
-
-        static Utilities()
-        {
-            Assembler = new Assembler.Assembler();
-        }
 
         /// <summary>
         /// The current process' memory, used for reading/writing.
@@ -48,6 +42,10 @@ namespace Reloaded.Hooks.Tools
         /// </summary>
         internal static byte[] SafeReadRaw(nuint address, int length)
         {
+            // Code and our own buffers are normally readable already; only change protection when they are not.
+            if (IsReadable(address, length))
+                return ReadRaw(address, length);
+
             var buffer = new byte[length];
             CurrentProcess.SafeRead(address, buffer);
             return buffer;
@@ -84,19 +82,23 @@ namespace Reloaded.Hooks.Tools
             CurrentProcess.SafeWrite(address, buffer);
         }
 
-        private static string Architecture(bool is64bit) => is64bit ? "use64" : "use32";
-
-        private static string SetAddress(nuint address) => $"org {address}";
-
         /// <summary>
         /// Writes a pointer to a given target address in unmanaged, non-reclaimable memory.
         /// </summary>
         /// <param name="target">The target address/value the pointer is pointing to.</param>
         /// <returns>Address of the pointer.</returns>
-        public static unsafe nuint WritePointer(nuint target)
+        public static unsafe nuint WritePointer(nuint target) => AddPointer(target, 1, int.MaxValue);
+
+        /// <summary>
+        /// Writes a pointer to a buffer within the given address range and returns the address of the pointer.
+        /// </summary>
+        private static unsafe nuint AddPointer(nuint target, nuint minimumAddress, nuint maximumAddress)
         {
-            var buffer = FindOrCreateBufferInRange(sizeof(nuint));
-            return buffer.Add(ref target);
+            lock (MemoryBuffer.GlobalLock)
+            {
+                var buffer = FindOrCreateBufferInRange(sizeof(nuint), minimumAddress, maximumAddress);
+                return buffer.Add(ref target);
+            }
         }
 
         /// <summary>
@@ -104,33 +106,34 @@ namespace Reloaded.Hooks.Tools
         /// </summary>
         /// <param name="target">The target memory location to jump to.</param>
         /// <param name="is64bit">True to generate x64 code, else false (x86 code).</param>
-        public static byte[] AssembleAbsoluteJump(nuint target, bool is64bit) => Assembler.Assemble(new[]
+        public static byte[] AssembleAbsoluteJump(nuint target, bool is64bit)
         {
-            Architecture(is64bit),
-            GetAbsoluteJumpMnemonics(target, is64bit)
-        });
+            // jmp [pointer]: the same bytes FASM produces for the text returned by GetAbsoluteJumpMnemonics.
+            var pointer = AddPointer(target, 1, UInt32.MaxValue);
+            return EncodeAbsoluteJump(pointer, is64bit);
+        }
 
         /// <summary>
         /// Assembles a push + return combination to a given target address.
         /// </summary>
         /// <param name="target">The target memory location to jump to.</param>
         /// <param name="is64bit">True to generate x64 code, else false (x86 code).</param>
-        public static byte[] AssemblePushReturn(nuint target, bool is64bit) => Assembler.Assemble(new[]
-        {
-            Architecture(is64bit),
-            GetPushReturnMnemonics(target, is64bit)
-        });
+        /// <exception cref="ArgumentOutOfRangeException">On x64, <paramref name="target"/> does not fit in the sign-extended 32-bit immediate of a push.</exception>
+        public static byte[] AssemblePushReturn(nuint target, bool is64bit) => EncodePushReturn(target, is64bit);
 
         /// <summary>
         /// Assembles a relative (to EIP/RIP) jump by a user specified offset.
         /// </summary>
         /// <param name="relativeJumpOffset">Offset relative to EIP/RIP to jump to.</param>
         /// <param name="is64bit">True to generate x64 code, else false (x86 code).</param>
-        public static byte[] AssembleRelativeJump(IntPtr relativeJumpOffset, bool is64bit) => Assembler.Assemble(new[]
+        public static byte[] AssembleRelativeJump(IntPtr relativeJumpOffset, bool is64bit)
         {
-            Architecture(is64bit),
-            GetRelativeJumpMnemonics(relativeJumpOffset, is64bit)
-        });
+            // The offset is counted from the start of the jump instruction, as in the FASM text this used to assemble.
+            if (!TryEncodeRelativeJump(0, (long)relativeJumpOffset, is64bit, out var bytes))
+                throw new ArgumentOutOfRangeException(nameof(relativeJumpOffset), "Offset is out of range of a relative jump.");
+
+            return bytes;
+        }
 
         /// <summary>
         /// Assembles a relative (to EIP/RIP) jump by a user specified offset.
@@ -151,17 +154,9 @@ namespace Reloaded.Hooks.Tools
         /// </param>
         public static byte[] AssembleRelativeJump(nuint currentAddress, nuint targetAddress, bool is64bit, out bool isProxied)
         {
-            long offset = (long)targetAddress - (long)currentAddress;
-            isProxied = Math.Abs(offset) > Int32.MaxValue;
+            isProxied = !TryEncodeRelativeJump((long)currentAddress, (long)targetAddress, is64bit, out var bytes);
             if (!isProxied)
-            {
-                return Assembler.Assemble(new[]
-                {
-                    Architecture(is64bit),
-                    SetAddress(currentAddress),
-                    is64bit ? $"jmp qword {targetAddress}" : $"jmp dword {targetAddress}"
-                });
-            }
+                return bytes;
 
             // Hack: Work around invalid jumps.
             // There are legitimate possibilities of edge cases whereby it may not be possible to
@@ -175,15 +170,14 @@ namespace Reloaded.Hooks.Tools
             // If we are exceeding the max jump range, try to
             // find a buffer within the range of currentaddress and
             // jump to it, then absolute jump from that one.
-            var minMax = GetRelativeJumpMinMax(currentAddress);
-            var buffer  = FindOrCreateBufferInRange(16, minMax.min, minMax.max); // No code alignment as this is edge case.
-            var absoluteJumpAddress = buffer.Add(AssembleAbsoluteJump(targetAddress, is64bit));
-            return Assembler.Assemble(new[]
-            {
-                Architecture(is64bit),
-                SetAddress(currentAddress),
-                is64bit ? $"jmp qword {absoluteJumpAddress}" : $"jmp dword {absoluteJumpAddress}"
-            });
+            // Leave room for the proxy itself so that its start stays reachable from the end of our jump.
+            const int proxySize = 16;
+            var minMax = GetRelativeJumpMinMax(currentAddress, Int32.MaxValue - (proxySize * 2));
+            var absoluteJumpAddress = AddCode(proxySize, minMax.min, minMax.max, 4, _ => AssembleAbsoluteJump(targetAddress, is64bit)); // No code alignment as this is edge case.
+            if (!TryEncodeRelativeJump((long)currentAddress, (long)absoluteJumpAddress, is64bit, out bytes))
+                throw new HookException($"Reloaded.Hooks: Could not place a jump proxy within relative jump range of {currentAddress:X}.");
+
+            return bytes;
         }
 
         /// <summary>
@@ -193,8 +187,7 @@ namespace Reloaded.Hooks.Tools
         /// <param name="is64bit">True to generate x64 code, else false (x86 code).</param>
         public static string GetAbsoluteJumpMnemonics(nuint target, bool is64bit)
         {
-            var buffer = FindOrCreateBufferInRange(IntPtr.Size, 1, UInt32.MaxValue);
-            nuint functionPointer = buffer.Add(ref target);
+            nuint functionPointer = AddPointer(target, 1, UInt32.MaxValue);
 
             if (is64bit) return "jmp qword [qword " + functionPointer + "]";
             else         return "jmp dword [" + functionPointer + "]";
@@ -207,8 +200,7 @@ namespace Reloaded.Hooks.Tools
         /// <param name="is64bit">True to generate x64 code, else false (x86 code).</param>
         public static string GetAbsoluteCallMnemonics(nuint target, bool is64bit)
         {
-            var buffer = FindOrCreateBufferInRange(IntPtr.Size, 1, UInt32.MaxValue);
-            nuint functionPointer = buffer.Add(ref target);
+            nuint functionPointer = AddPointer(target, 1, UInt32.MaxValue);
 
             if (is64bit) return "call qword [qword " + functionPointer + "]";
             else         return "call dword [" + functionPointer + "]";
@@ -287,9 +279,7 @@ namespace Reloaded.Hooks.Tools
             byte[] newBytesArray = newBytes.ToArray();
 
             var minMax = GetRelativeJumpMinMax(targetAddress, maxDisplacement);
-            var buffer = FindOrCreateBufferInRange(newBytesArray.Length, minMax.min, minMax.max);
-
-            return buffer.Add(newBytesArray);
+            return AddCode(newBytesArray.Length, minMax.min, minMax.max, 4, _ => newBytesArray);
         }
 
         /// <summary>
@@ -304,24 +294,74 @@ namespace Reloaded.Hooks.Tools
             const int alignment = 16;
             int maxFunctionSize = alignment + Constants.MaxAbsJmpSize + minBytesUsed;
             var minMax = Utilities.GetRelativeJumpMinMax(targetPtr, Int32.MaxValue - maxFunctionSize);
-            var buffer = Utilities.FindOrCreateBufferInRange(maxFunctionSize, minMax.min, minMax.max);
-            
-            return buffer.ExecuteWithLock(() =>
+            var reservedSize = Math.Max(Constants.MaxAbsJmpSize, minBytesUsed);
+
+            return AddCode(reservedSize, minMax.min, minMax.max, alignment, codeAddress =>
             {
-                // Align the code.
-                buffer.SetAlignment(alignment);
-                var codeAddress = buffer.Properties.WritePointer;
                 var bytes = TryAssembleRelativeJumpArray(codeAddress, targetPtr, is64Bit, out _);
-                var result = buffer.Add(bytes, 1);
+                if (bytes.Length >= minBytesUsed)
+                    return bytes;
 
-                var bytesUsed  = buffer.Properties.WritePointer - codeAddress;
-                var extraBytes = minBytesUsed - (int)bytesUsed;
-                if (extraBytes > 0)
-                    buffer.Add((int)extraBytes, 1);
+                // Keep the requested number of bytes, so the jump can later be overwritten with a longer one.
+                var padded = new byte[minBytesUsed];
+                bytes.CopyTo(padded, 0);
+                for (int x = bytes.Length; x < padded.Length; x++)
+                    padded[x] = 0xCC;
 
-                return result;
+                return padded;
             });
         }
+
+        /// <summary>
+        /// Writes code to a buffer within the given address range and returns its address.
+        /// </summary>
+        /// <param name="size">Expected size of the code. Only used to pick a buffer; larger code is handled.</param>
+        /// <param name="minimumAddress">Minimum address of the code.</param>
+        /// <param name="maximumAddress">Maximum address of the code.</param>
+        /// <param name="alignment">Alignment of the code.</param>
+        /// <param name="encode">Produces the code for the address it is passed.</param>
+        /// <remarks>
+        ///     The space is reserved before <paramref name="encode"/> runs, so code that allocates more buffer space while encoding
+        ///     (e.g. pointers for absolute jumps) cannot move it. If the code turns out larger than the space reserved, the space is
+        ///     abandoned and the code is encoded again for a larger reservation.
+        /// </remarks>
+        internal static nuint AddCode(int size, nuint minimumAddress, nuint maximumAddress, int alignment, Func<nuint, byte[]> encode)
+        {
+            lock (MemoryBuffer.GlobalLock)
+            {
+                for (int attempt = 0; ; attempt++)
+                {
+                    var buffer  = FindOrCreateBufferInRange(size, minimumAddress, maximumAddress, alignment);
+                    var address = buffer.Add(size, alignment);
+                    byte[] bytes;
+                    try
+                    {
+                        bytes = encode(address);
+                    }
+                    catch
+                    {
+                        // Give the space back so failed attempts don't use up the buffer; this does nothing if the
+                        // encoder added something to the buffer after the reservation.
+                        buffer.TrimReservation(address, size, 0);
+                        throw;
+                    }
+
+                    if (bytes.Length <= size)
+                    {
+                        CopyToMemory(address, bytes);
+                        buffer.TrimReservation(address, size, bytes.Length);
+                        return address;
+                    }
+
+                    if (attempt >= 4)
+                        throw new HookException($"Reloaded.Hooks: Generated code keeps growing past its reserved size ({bytes.Length} > {size} bytes).");
+
+                    size = bytes.Length + 32;
+                }
+            }
+        }
+
+        private static unsafe void CopyToMemory(nuint address, byte[] bytes) => bytes.AsSpan().CopyTo(new Span<byte>((void*)address, bytes.Length));
         
         /// <summary>
         /// Retrieves the length of the hook for trampoline, mid-function hooks etc.
@@ -337,13 +377,18 @@ namespace Reloaded.Hooks.Tools
                 disassembled exceeds the user set length of instructions to be assembled.
              */
 
-            using var unmanagedMemStream = new UnmanagedMemoryStream((byte*)hookAddress, 128);
+            // Bytes are read one at a time as they are decoded, so the stream may be longer than the code that is read.
+            const int maxInstructionLength = 15;
+            using var unmanagedMemStream = new UnmanagedMemoryStream((byte*)hookAddress, Math.Max(128, hookLength + maxInstructionLength));
             var decoder = Decoder.Create(is64Bit ? 64 : 32, new StreamCodeReader(unmanagedMemStream));
 
             int completeHookLength = 0;
             while (completeHookLength < hookLength)
             {
                 decoder.Decode(out var instruction);
+                if (instruction.Length == 0 || decoder.LastError == DecoderError.NoMoreBytes)
+                    throw new HookException($"Reloaded.Hooks: Could not decode {hookLength} bytes of instructions at {hookAddress:X}.");
+
                 completeHookLength += instruction.Length;
             }
 
@@ -392,10 +437,13 @@ namespace Reloaded.Hooks.Tools
 #endif
         TFunction>()
         {
-            if (TryGetIFuncPtrFromType<TFunction>(out IFuncPtr ptr))
-                return ptr.NumberOfParameters;
+            var cached = ParameterCounts<TFunction>.Count;
+            if (cached >= 0)
+                return cached;
 
-            return GetNumberofParameters(typeof(TFunction));
+            var count = TryGetIFuncPtrFromType<TFunction>(out IFuncPtr ptr) ? ptr.NumberOfParameters : GetNumberofParameters(typeof(TFunction));
+            ParameterCounts<TFunction>.Count = count;
+            return count;
         }
 
 
@@ -411,10 +459,22 @@ namespace Reloaded.Hooks.Tools
 #endif
         TFunction>()
         {
-            if (TryGetIFuncPtrFromType<TFunction>(out IFuncPtr ptr))
-                return ptr.NumberOfParametersWithoutFloats;
+            var cached = ParameterCounts<TFunction>.CountWithoutFloats;
+            if (cached >= 0)
+                return cached;
 
-            return GetNumberofParametersWithoutFloats(typeof(TFunction));
+            var count = TryGetIFuncPtrFromType<TFunction>(out IFuncPtr ptr) ? ptr.NumberOfParametersWithoutFloats : GetNumberofParametersWithoutFloats(typeof(TFunction));
+            ParameterCounts<TFunction>.CountWithoutFloats = count;
+            return count;
+        }
+
+        /// <summary>
+        /// Parameter counts of each function type, worked out once. -1 until known.
+        /// </summary>
+        private static class ParameterCounts<TFunction>
+        {
+            internal static int Count = -1;
+            internal static int CountWithoutFloats = -1;
         }
 
         /// <summary>
@@ -469,6 +529,43 @@ namespace Reloaded.Hooks.Tools
         }
 
         /// <summary>
+        /// Checks whether every byte of a range of memory is committed and can be read from.
+        /// </summary>
+        /// <param name="address">Start of the range.</param>
+        /// <param name="length">Length of the range.</param>
+        internal static unsafe bool IsReadable(nuint address, int length)
+        {
+            const Native.MEM_PROTECTION canReadMask = (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY);
+            const uint memCommit = 0x1000;
+
+            if (length <= 0)
+                return true;
+
+            nuint end = address + (nuint)length;
+            if (end < address)
+                return false;
+
+            nuint current = address;
+            while (current < end)
+            {
+                Native.MEMORY_BASIC_INFORMATION mbi = default;
+                if (Native.VirtualQuery(current.ToSigned(), ref mbi, (UIntPtr)sizeof(Native.MEMORY_BASIC_INFORMATION)) == IntPtr.Zero)
+                    return false;
+
+                if (mbi.State != memCommit || (mbi.Protect & canReadMask) == 0 || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0)
+                    return false;
+
+                nuint regionEnd = (nuint)(void*)mbi.BaseAddress + (nuint)(void*)mbi.RegionSize;
+                if (regionEnd <= current)
+                    return false;
+
+                current = regionEnd;
+            }
+
+            return true;
+        }
+
+        /// <summary>
         /// Checks whether a given address in memory can be read from.
         /// </summary>
         /// <param name="address">The target address.</param>
@@ -515,11 +612,8 @@ namespace Reloaded.Hooks.Tools
         /// <param name="isRelative">True if the jump is relative, else false.</param>
         public static byte[] TryAssembleRelativeJumpArray(nuint source, nuint target, bool is64Bit, out bool isRelative)
         {
-            var minMax = GetRelativeJumpMinMax(source);
-            isRelative = new AddressRange(minMax.min, minMax.max).Contains(target);
-            return isRelative ?
-                AssembleRelativeJump(source, target, is64Bit) :
-                AssembleAbsoluteJump(target, is64Bit);
+            isRelative = TryEncodeRelativeJump((long)source, (long)target, is64Bit, out var relativeJump);
+            return isRelative ? relativeJump : AssembleAbsoluteJump(target, is64Bit);
         }
 
         /// <summary>
@@ -547,7 +641,7 @@ namespace Reloaded.Hooks.Tools
         {
             int requiredSize = size + alignment;
 
-            lock (_bufferLock)
+            lock (MemoryBuffer.GlobalLock)
             {
                 foreach (var existing in _buffers)
                 {
@@ -567,6 +661,85 @@ namespace Reloaded.Hooks.Tools
                 _buffers.Add(buffer);
                 return buffer;
             }
+        }
+
+        /*
+         * ------------------------
+         * Fixed instruction forms
+         * ------------------------
+         *
+         * These produce the same bytes FASM produced for the equivalent text,
+         * without going through the assembler.
+         */
+
+        /// <summary>
+        /// Encodes `jmp [pointer]`: FF 25 disp32 on x86; FF 24 25 disp32 on x64, with a 67 prefix when the pointer is above 2GB.
+        /// </summary>
+        internal static byte[] EncodeAbsoluteJump(nuint pointerAddress, bool is64bit)
+        {
+            if ((ulong)pointerAddress > UInt32.MaxValue)
+                throw new ArgumentOutOfRangeException(nameof(pointerAddress), "Jump pointer must be in the first 4GB of memory.");
+
+            uint pointer = (uint)pointerAddress;
+            if (!is64bit)
+                return new byte[] { 0xFF, 0x25, (byte)pointer, (byte)(pointer >> 8), (byte)(pointer >> 16), (byte)(pointer >> 24) };
+
+            // A 32-bit displacement is sign extended, so pointers at 2GB or more need the 32-bit address size prefix.
+            if (pointer <= Int32.MaxValue)
+                return new byte[] { 0xFF, 0x24, 0x25, (byte)pointer, (byte)(pointer >> 8), (byte)(pointer >> 16), (byte)(pointer >> 24) };
+
+            return new byte[] { 0x67, 0xFF, 0x24, 0x25, (byte)pointer, (byte)(pointer >> 8), (byte)(pointer >> 16), (byte)(pointer >> 24) };
+        }
+
+        /// <summary>
+        /// Encodes `jmp rel8` (EB) when the target is in short range, else `jmp rel32` (E9).
+        /// Returns false if the target is out of rel32 range. Displacements are measured from the end of the instruction.
+        /// </summary>
+        /// <remarks>
+        ///     In 32-bit code the instruction pointer wraps around at 4GB, so every target can be reached.
+        /// </remarks>
+        internal static bool TryEncodeRelativeJump(long currentAddress, long targetAddress, bool is64bit, out byte[] bytes)
+        {
+            long shortDisplacement = targetAddress - (currentAddress + 2);
+            long nearDisplacement  = targetAddress - (currentAddress + 5);
+            if (!is64bit)
+            {
+                shortDisplacement = (int)(uint)shortDisplacement;
+                nearDisplacement  = (int)(uint)nearDisplacement;
+            }
+
+            if (shortDisplacement >= SByte.MinValue && shortDisplacement <= SByte.MaxValue)
+            {
+                bytes = new byte[] { 0xEB, (byte)(sbyte)shortDisplacement };
+                return true;
+            }
+
+            if (nearDisplacement >= Int32.MinValue && nearDisplacement <= Int32.MaxValue)
+            {
+                int displacement = (int)nearDisplacement;
+                bytes = new byte[] { 0xE9, (byte)displacement, (byte)(displacement >> 8), (byte)(displacement >> 16), (byte)(displacement >> 24) };
+                return true;
+            }
+
+            bytes = null;
+            return false;
+        }
+
+        /// <summary>
+        /// Encodes `push target; ret`, using the short push form (6A) for values that fit a signed byte.
+        /// </summary>
+        internal static byte[] EncodePushReturn(nuint target, bool is64bit)
+        {
+            // push imm32 is sign extended to the stack slot size.
+            long value = is64bit ? (long)(ulong)target : (int)(uint)target;
+            if (is64bit && (value < Int32.MinValue || value > Int32.MaxValue))
+                throw new ArgumentOutOfRangeException(nameof(target), "On x64, a push immediate can only hold addresses below 2GB.");
+
+            if (value >= SByte.MinValue && value <= SByte.MaxValue)
+                return new byte[] { 0x6A, (byte)(sbyte)value, 0xC3 };
+
+            int immediate = (int)value;
+            return new byte[] { 0x68, (byte)immediate, (byte)(immediate >> 8), (byte)(immediate >> 16), (byte)(immediate >> 24), 0xC3 };
         }
 
         /*

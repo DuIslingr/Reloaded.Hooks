@@ -102,15 +102,11 @@ namespace Reloaded.Hooks.X86
             // Please do a pull request though and we can stick some code to predict the size.
             const int MaxFunctionSize = 256;
             var minMax = Utilities.GetRelativeJumpMinMax(functionAddress, Int32.MaxValue - MaxFunctionSize);
-            var buffer = Utilities.FindOrCreateBufferInRange(MaxFunctionSize, minMax.min, minMax.max);
             var numberOfParameters = Utilities.GetNumberofParameters<TFunction>();
 
-            return buffer.ExecuteWithLock(() =>
+            // The size is checked once assembled; a larger wrapper is moved to a larger space.
+            return Utilities.AddCode(MaxFunctionSize, minMax.min, minMax.max, 16, codeAddress =>
             {
-                // Align the code.
-                buffer.SetAlignment(16);
-                var codeAddress = buffer.Properties.WritePointer;
-
                 // Write pointer.
                 // toFunction (target) is CDECL
                 List<string> assemblyCode = new List<string>
@@ -120,14 +116,20 @@ namespace Reloaded.Hooks.X86
                 };
 
                 // Calculate some stack stuff.
-                int fromStackParamBytesTotal = (fromConvention.Cleanup == StackCleanup.Caller) ? (numberOfParameters - fromConvention.SourceRegisters.Length) * 4 : 0;
-                int toStackParamBytesTotal = (toConvention.Cleanup == StackCleanup.Callee) ? (numberOfParameters - toConvention.SourceRegisters.Length) * 4 : 0;
+                // A function with fewer parameters than registers has no stack parameters, not a negative number of them.
+                int fromStackParams = Math.Max(numberOfParameters - fromConvention.SourceRegisters.Length, 0);
+                int toStackParams = Math.Max(numberOfParameters - toConvention.SourceRegisters.Length, 0);
+                int fromStackParamBytesTotal = (fromConvention.Cleanup == StackCleanup.Caller) ? fromStackParams * 4 : 0;
+                int toStackParamBytesTotal = (toConvention.Cleanup == StackCleanup.Callee) ? toStackParams * 4 : 0;
                 int stackCleanupBytesTotal = fromStackParamBytesTotal + fromConvention.ReservedStackSpace;
+
+                // The return register carries the result back to the caller, so it must not be restored.
+                var savedRegisters = toConvention.CalleeSavedRegisters.Where(register => register != toConvention.ReturnRegister).ToArray();
 
                 // Callee Saved Registers
                 assemblyCode.Add("push ebp");       // Backup old call frame
                 assemblyCode.Add("mov ebp, esp");   // Setup new call frame
-                foreach (var register in toConvention.CalleeSavedRegisters)
+                foreach (var register in savedRegisters)
                     assemblyCode.Add($"push {register}");
 
                 // Reserve Extra Stack Space
@@ -150,14 +152,14 @@ namespace Reloaded.Hooks.X86
                     assemblyCode.Add($"mov {toConvention.ReturnRegister}, {fromConvention.ReturnRegister}");
 
                 // Callee Restore Registers
-                foreach (var register in Enumerable.Reverse(toConvention.CalleeSavedRegisters))
+                foreach (var register in Enumerable.Reverse(savedRegisters))
                     assemblyCode.Add($"pop {register}");
 
                 assemblyCode.Add("pop ebp");
                 assemblyCode.Add($"ret {toStackParamBytesTotal}"); // FASM optimizes `ret 0` as `ret`
 
-                // Write function to buffer and return pointer.
-                return buffer.Add(Utilities.Assembler.Assemble(assemblyCode.ToArray()), 1);
+                // Return the function for writing to the buffer.
+                return Utilities.Assembler.Assemble(assemblyCode.ToArray());
             });
         }
 
@@ -188,8 +190,9 @@ namespace Reloaded.Hooks.X86
                 baseStackOffset -= 4;
             }
 
+            // ebp now holds our frame pointer; a parameter passed in ebp was saved at [ebp + 0] by `push ebp`.
             for (int x = Math.Min(toRegisters.Length, parameterCount) - 1; x >= 0; x--)
-                assemblyCode.Add($"push {toRegisters[x]}");
+                assemblyCode.Add(toRegisters[x] == Register.ebp ? "push dword [ebp]" : $"push {toRegisters[x]}");
 
             // Now pop all necessary registers to target. (Left to Right)
             for (int x = 0; x < fromRegisters.Length && x < parameterCount; x++)

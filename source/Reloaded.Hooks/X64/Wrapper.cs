@@ -100,15 +100,11 @@ namespace Reloaded.Hooks.X64
             // Please do a pull request though and we can stick some code to predict the size.
             const int MaxFunctionSize = 384;
             var minMax = Utilities.GetRelativeJumpMinMax(functionAddress, Int32.MaxValue - MaxFunctionSize);
-            var buffer = Utilities.FindOrCreateBufferInRange(MaxFunctionSize, minMax.min, minMax.max);
             int numberOfParameters = Utilities.GetNumberofParametersWithoutFloats<TFunction>();
 
-            return buffer.ExecuteWithLock(() =>
+            // The size is checked once assembled; a larger wrapper is moved to a larger space.
+            return Utilities.AddCode(MaxFunctionSize, minMax.min, minMax.max, 16, codeAddress =>
             {
-                // Align the code.
-                buffer.SetAlignment(16);
-                var codeAddress = buffer.Properties.WritePointer;
-
                 // Retrieve number of parameters.
                 List<string> assemblyCode = new List<string>
                 {
@@ -116,13 +112,26 @@ namespace Reloaded.Hooks.X64
                     $"org {codeAddress}"
                 };
 
+                // The return register carries the result back to the caller, so it must not be restored.
+                var savedRegisters = toConvention.CalleeSavedRegisters.Where(register => register != toConvention.ReturnRegister).ToArray();
+
+                // XMM6-XMM15 are non-volatile in the Microsoft convention, but other conventions (e.g. SystemV) may change them.
+                bool saveXmmRegisters = FunctionAttribute.Microsoft.Equals(toConvention) && !FunctionAttribute.Microsoft.Equals(fromConvention);
+
                 // On enter, stack is misaligned by 8.
                 // Callee Backup Registers
                 // Backup Stack Frame
                 assemblyCode.Add("push rbp");       // Backup old call frame
                 assemblyCode.Add("mov rbp, rsp");   // Setup new call frame
-                foreach (var register in toConvention.CalleeSavedRegisters)
+                foreach (var register in savedRegisters)
                     assemblyCode.Add($"push {register}");
+
+                if (saveXmmRegisters)
+                {
+                    assemblyCode.Add($"sub rsp, {XmmSaveAreaSize}");
+                    for (int x = 0; x < NumNonVolatileXmmRegisters; x++)
+                        assemblyCode.Add($"movdqu [rsp + {x * 16}], xmm{FirstNonVolatileXmmRegister + x}");
+                }
 
                 // Even my mind gets a bit confused. So here is a reminder:
                 // fromConvention is the convention that gets called.
@@ -131,11 +140,12 @@ namespace Reloaded.Hooks.X64
                 targetStackParameters = targetStackParameters < 0 ? 0 : targetStackParameters;
 
                 int stackParamBytesTotal = ((targetStackParameters) * 8);
-                int stackMisalignment = (stackParamBytesTotal + 8) % 16; // Adding +8 here because we assume that we are starting with a misaligned stack.
                 int shadowSpace = fromConvention.ShadowSpace ? 32 : 0;
 
-                // Note: Our stack is already aligned at this point because of `push` above.
-                // stackBytesTotal % 16 represent the amount of bytes away from alignment after pushing parameters up the stack.
+                // The stack is 16 byte aligned after `push rbp` (the caller's call misaligned it by 8).
+                // Count what is pushed after that: saved registers and stack parameters. (The XMM area is a multiple of 16.)
+                int stackMisalignment = ((savedRegisters.Length * 8) + stackParamBytesTotal) % 16;
+
                 // Setup stack alignment.
                 if (stackMisalignment != 0)
                     assemblyCode.Add($"sub rsp, {stackMisalignment}");
@@ -155,21 +165,33 @@ namespace Reloaded.Hooks.X64
                 if (stackParamBytesTotal + shadowSpace + stackMisalignment != 0)
                     assemblyCode.Add($"add rsp, {stackParamBytesTotal + shadowSpace + stackMisalignment}");
 
+                if (saveXmmRegisters)
+                {
+                    for (int x = 0; x < NumNonVolatileXmmRegisters; x++)
+                        assemblyCode.Add($"movdqu xmm{FirstNonVolatileXmmRegister + x}, [rsp + {x * 16}]");
+
+                    assemblyCode.Add($"add rsp, {XmmSaveAreaSize}");
+                }
+
                 // Marshal return register back from target to source.
                 if (fromConvention.ReturnRegister != toConvention.ReturnRegister)
                     assemblyCode.Add($"mov {toConvention.ReturnRegister}, {fromConvention.ReturnRegister}");
 
                 // Callee Restore Registers
-                foreach (var register in Enumerable.Reverse(toConvention.CalleeSavedRegisters))
+                foreach (var register in Enumerable.Reverse(savedRegisters))
                     assemblyCode.Add($"pop {register}");
 
                 assemblyCode.Add("pop rbp");
                 assemblyCode.Add("ret");
 
-                // Write function to buffer and return pointer.
-                return buffer.Add(Utilities.Assembler.Assemble(assemblyCode.ToArray()), 1);
+                // Return the function for writing to the buffer.
+                return Utilities.Assembler.Assemble(assemblyCode.ToArray());
             });
         }
+
+        private const int FirstNonVolatileXmmRegister = 6;
+        private const int NumNonVolatileXmmRegisters  = 10; // XMM6 - XMM15
+        private const int XmmSaveAreaSize             = NumNonVolatileXmmRegisters * 16;
 
         private static string[] AssembleFunctionParameters(int parameterCount, ref IFunctionAttribute fromConvention, ref IFunctionAttribute toConvention)
         {
@@ -204,8 +226,9 @@ namespace Reloaded.Hooks.X64
                 baseStackOffset -= 8;
             }
             
+            // rbp now holds our frame pointer; a parameter passed in rbp was saved at [rbp + 0] by `push rbp`.
             for (int x = Math.Min(toConvention.SourceRegisters.Length, parameterCount) - 1; x >= 0; x--) 
-                assemblyCode.Add($"push {toConvention.SourceRegisters[x]}");
+                assemblyCode.Add(toConvention.SourceRegisters[x] == FunctionAttribute.Register.rbp ? "push qword [rbp]" : $"push {toConvention.SourceRegisters[x]}");
 
             // Pop all necessary registers to target. (Left to Right)
             for (int x = 0; x < fromConvention.SourceRegisters.Length && x < parameterCount; x++)

@@ -36,9 +36,9 @@
         /// ReloadedFunction Attribute:
         ///     TargetRegisters:    ECX, EDX
         ///     ReturnRegister:     EAX    
-        ///     Cleanup:            Caller
+        ///     Cleanup:            Callee
         /// 
-        /// Caller cleanup: If necessary, the stack is cleaned up by the caller.
+        /// Callee cleanup: The called function pops any stack arguments when it returns.
         /// </summary>
         Fastcall,
 

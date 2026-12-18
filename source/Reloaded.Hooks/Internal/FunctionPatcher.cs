@@ -1,8 +1,8 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.IO;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Iced.Intel;
 using Reloaded.Hooks.Definitions;
 using Reloaded.Hooks.Definitions.Helpers;
@@ -18,7 +18,6 @@ namespace Reloaded.Hooks.Internal
     {
         private bool _is64Bit;
         private FunctionHookOptions _options;
-        private ProcessModule[] _modules;
 
         public FunctionPatcher(bool is64Bit, FunctionHookOptions options = null)
         {
@@ -94,10 +93,11 @@ namespace Reloaded.Hooks.Internal
                 Instruction nextInstruction = (x + 1 < instructions.Count) ? instructions[x + 1] : default;
                 JumpDetails jumpDetails;
 
-                if      (IsRelativeJump(instruction) && !IsJumpTargetInAModule(PC(instruction), GetRelativeJumpTarget(instruction)) )
+                // Jumps to elsewhere in the overwritten prologue are not hooks; they are left for Iced to relocate.
+                if      (IsRelativeJump(instruction) && !IsInPrologue(GetRelativeJumpTarget(instruction)) && !IsJumpTargetInAModule(PC(instruction), GetRelativeJumpTarget(instruction)) )
                     jumpDetails = RewriteRelativeJump(instruction, functionPatch);
-                else if (IsRIPRelativeJump(instruction) && !IsJumpTargetInAModule(PC(instruction), (nuint)GetRewriteRIPRelativeJumpTarget(instruction)) )
-                    jumpDetails = RewriteRIPRelativeJump(instruction, functionPatch);
+                else if (IsRIPRelativeJump(instruction) && TryGetRIPRelativeJumpTarget(instruction, out nuint ripJumpTarget) && !IsJumpTargetInAModule(PC(instruction), ripJumpTarget) )
+                    jumpDetails = RewriteRIPRelativeJump(instruction, ripJumpTarget, functionPatch);
                 else if (nextInstruction != default && IsPushReturn(instruction, nextInstruction) && !IsJumpTargetInAModule(PC(instruction), GetPushReturnTarget(instruction)) )
                     jumpDetails = RewritePushReturn(instruction, nextInstruction, functionPatch);
                 else
@@ -105,6 +105,7 @@ namespace Reloaded.Hooks.Internal
                     var offset  = instruction.IP - baseAddress;
                     var oldInsn = oldFunctionArr.AsSpan().Slice((int)offset, instruction.Length);
                     functionPatch.NewFunction.AddRange(oldInsn.ToArray());
+                    functionPatch.NewInstructions.Add(instruction);
                     continue; // No patching on no addresses to patch.
                 }
 
@@ -112,39 +113,49 @@ namespace Reloaded.Hooks.Internal
             }
 
             return functionPatch;
+
+            bool IsInPrologue(nuint target) => target >= baseAddress && target < endRip;
         }
 
         /// <summary>
-        /// Patches all jumps pointing to originalJmpTarget to point to newJmpTarget.
+        /// Patches all jumps whose target is mapped by <paramref name="getNewTarget"/> to jump to the mapped address instead.
         /// </summary>
         /// <param name="searchRange">Range of addresses where to patch jumps.</param>
-        /// <param name="originalJmpTarget">Address range of JMP targets to patch with newJmpTarget.</param>
-        /// <param name="newJmpTarget">The new address instructions should jmp to.</param>
-        private List<Patch> PatchJumpTargets_Internal(AddressRange searchRange, AddressRange originalJmpTarget, nuint newJmpTarget)
+        /// <param name="getNewTarget">Returns the new target for a jump target, or null if jumps to it should be left alone.</param>
+        private unsafe List<Patch> PatchJumpTargets_Internal(AddressRange searchRange, Func<nuint, nuint?> getNewTarget)
         {
             var patches = new List<Patch>();
+            if (searchRange.EndPointer <= searchRange.StartPointer)
+                return patches;
+
             int length = (int)(searchRange.EndPointer - searchRange.StartPointer);
-            var memory = TryReadFromMemory(searchRange.StartPointer, length);
-            
-            var decoder = Decoder.Create(_is64Bit ? 64 : 32, new ByteArrayCodeReader(memory));
+
+            // Decode straight from memory when we can; this range can be a whole module.
+            CodeReader reader = Utilities.IsReadable(searchRange.StartPointer, length)
+                ? new PointerCodeReader((byte*)searchRange.StartPointer, length)
+                : new ByteArrayCodeReader(Utilities.SafeReadRaw(searchRange.StartPointer, length));
+
+            var decoder = Decoder.Create(_is64Bit ? 64 : 32, reader);
             decoder.IP = searchRange.StartPointer;
-            var endRip = (nuint)memory.Length + searchRange.StartPointer;
+            var endRip = (nuint)length + searchRange.StartPointer;
 
-            var instructions = new List<Instruction>();
-            while (decoder.IP < endRip)
-                instructions.Add(decoder.Decode());
-
-            for (int x = 0; x < instructions.Count; x++)
+            var instruction = decoder.Decode();
+            while (true)
             {
-                Instruction instruction = instructions[x];
-                Instruction nextInstruction = (x + 1 < instructions.Count) ? instructions[x + 1] : default;
+                bool hasNext = decoder.IP < endRip;
+                Instruction nextInstruction = hasNext ? decoder.Decode() : default;
 
                 if (IsRelativeJump(instruction))
-                    PatchRelativeJump(instruction, ref originalJmpTarget, newJmpTarget, patches);
+                    PatchRelativeJump(instruction, getNewTarget, patches);
                 else if (IsRIPRelativeJump(instruction))
-                    PatchRIPRelativeJump(instruction, ref originalJmpTarget, newJmpTarget, patches);
-                else if (nextInstruction != default && IsPushReturn(instruction, nextInstruction))
-                    PatchPushReturn(instruction, ref originalJmpTarget, newJmpTarget, patches);
+                    PatchRIPRelativeJump(instruction, getNewTarget, patches);
+                else if (hasNext && IsPushReturn(instruction, nextInstruction))
+                    PatchPushReturn(instruction, getNewTarget, patches);
+
+                if (!hasNext)
+                    break;
+
+                instruction = nextInstruction;
             }
 
             // Return all the addresses to patch!.
@@ -163,25 +174,32 @@ namespace Reloaded.Hooks.Internal
 
         private nuint GetRelativeJumpTarget(Instruction instruction) => (nuint)GetJumpTarget(instruction);
 
-        private nuint GetRewriteRIPRelativeJumpTarget(Instruction instruction)
+        /// <summary>
+        /// Reads the pointer used by a `jmp [rip+x]`. Returns false if the pointer cannot be read.
+        /// </summary>
+        private bool TryGetRIPRelativeJumpTarget(Instruction instruction, out nuint target)
         {
-            var pointerAddress = instruction.IPRelativeMemoryAddress;
-            if (Utilities.IsBadReadPtr((IntPtr)pointerAddress))
-                return 0;
-            return Utilities.Read<nuint>((nuint)pointerAddress);
+            var pointerAddress = (nuint)instruction.IPRelativeMemoryAddress;
+            if (!Utilities.IsReadable(pointerAddress, IntPtr.Size))
+            {
+                target = 0;
+                return false;
+            }
+
+            target = Utilities.Read<nuint>(pointerAddress);
+            return true;
         }
 
         private JumpDetails RewriteRelativeJump(Instruction instruction, FunctionPatch patch)
         {
             nuint originalJmpTarget = GetRelativeJumpTarget(instruction);
-            patch.NewFunction.AddRange(Utilities.AssembleAbsoluteJump(originalJmpTarget, _is64Bit));
+            AddReplacement(patch, instruction, Utilities.AssembleAbsoluteJump(originalJmpTarget, _is64Bit));
             return new JumpDetails(PC(instruction), originalJmpTarget);
         }
 
-        private JumpDetails RewriteRIPRelativeJump(Instruction instruction, FunctionPatch patch)
+        private JumpDetails RewriteRIPRelativeJump(Instruction instruction, nuint targetAddress, FunctionPatch patch)
         {
-            nuint targetAddress = GetRewriteRIPRelativeJumpTarget(instruction);
-            patch.NewFunction.AddRange(Utilities.AssembleAbsoluteJump(targetAddress, _is64Bit));
+            AddReplacement(patch, instruction, Utilities.AssembleAbsoluteJump(targetAddress, _is64Bit));
             return new JumpDetails(PC(instruction), targetAddress);
         }
 
@@ -189,21 +207,36 @@ namespace Reloaded.Hooks.Internal
         {
             // Push does not support 64bit immediates. This makes our life considerably easier.
             nuint originalJmpTarget = GetPushReturnTarget(pushInstruction);
-            patch.NewFunction.AddRange(Utilities.AssembleAbsoluteJump(originalJmpTarget, _is64Bit));
+            AddReplacement(patch, pushInstruction, Utilities.AssembleAbsoluteJump(originalJmpTarget, _is64Bit));
             return new JumpDetails(PC(retInstruction), originalJmpTarget);
+        }
+
+        /// <summary>
+        /// Adds the code replacing <paramref name="original"/> to the patch.
+        /// The replacement keeps the original instruction's address, so the instructions after it keep theirs too when Iced relocates them.
+        /// </summary>
+        private void AddReplacement(FunctionPatch patch, Instruction original, byte[] replacement)
+        {
+            patch.NewFunction.AddRange(replacement);
+
+            var decoder = Decoder.Create(_is64Bit ? 64 : 32, new ByteArrayCodeReader(replacement));
+            decoder.IP  = original.IP;
+            var endRip  = original.IP + (ulong)replacement.Length;
+            while (decoder.IP < endRip)
+                patch.NewInstructions.Add(decoder.Decode());
         }
 
         /* == Patch Function ==
          
           First a function stub is generated containing:
-          1. Opcodes between Instruction.IP and "newAddress"
+          1. Opcodes between Instruction.IP and "newAddress", relocated to the stub's address.
           2. a jmp to "newAddress".
 
           Then these functions look at the original JMP target and look for jumps back to 
-          the end of the instruction.          
+          the opcodes we overwrite.
           
-          Patches are then generated that convert those jumps back to jumps to the location of
-          function stub.
+          Patches are then generated that convert those jumps back to jumps to the same
+          instruction in the function stub.
 
           Patches are added to patch.Patches.
         */
@@ -216,25 +249,120 @@ namespace Reloaded.Hooks.Internal
 
             /* Get original opcodes after original JMP instruction. */
 
+            // Jumps back to newAddress or later land on code we don't overwrite, and need no patch.
             nuint startRemainingOpcodes = jumpDetails.JumpOpcodeEnd;
+            if (startRemainingOpcodes >= newAddress)
+                return;
+
             int lengthRemainingOpcodes   = (int)(newAddress - startRemainingOpcodes);
-            var remainingInstructions = TryReadFromMemory(startRemainingOpcodes, lengthRemainingOpcodes);
+            var remainingBytes           = Utilities.SafeReadRaw(startRemainingOpcodes, lengthRemainingOpcodes);
+            var remainingInstructions    = new InstructionList();
+            var decoder                  = Decoder.Create(_is64Bit ? 64 : 32, new ByteArrayCodeReader(remainingBytes));
+            decoder.IP                   = startRemainingOpcodes;
+            while (decoder.IP < newAddress)
+                decoder.Decode(out remainingInstructions.AllocUninitializedElement());
 
             /* Build function stub + patches. */
 
             // Must guarantee relative jumps to be patches can reach our new prologue
             // as such must get range of search first before creating stub.
-            nuint maxDisplacement      = Int32.MaxValue - searchLength;
-            nuint newOriginalPrologue  = Utilities.InsertJump(remainingInstructions, _is64Bit, newAddress, originalJmpTarget, (nint)maxDisplacement);
-            
-            // Catch all return addresses in page range.
-            var pageRange       = new AddressRange(initialSearchPointer, initialSearchPointer + searchLength);
-            var jumpTargetRange = new AddressRange(startRemainingOpcodes, newAddress);
+            int estimatedStubSize  = (lengthRemainingOpcodes * 2) + 32;
+            long maxDisplacement   = Int32.MaxValue - (long)searchLength - estimatedStubSize;
+            var minMax             = Utilities.GetRelativeJumpMinMax(originalJmpTarget, (nint)Math.Max(maxDisplacement, UInt16.MaxValue));
 
-            patch.Patches = PatchJumpTargets(pageRange, originalJmpTarget, jumpTargetRange, newOriginalPrologue);
+            uint[] newOffsets = null;
+            byte[] stub = null;
+            nuint newOriginalPrologue = Utilities.AddCode(estimatedStubSize, minMax.min, minMax.max, 16, address => stub = EncodeStub(remainingInstructions, newAddress, address, out newOffsets));
+
+            // Each overwritten instruction maps to its copy in the stub.
+            var stubTargets = new Dictionary<nuint, nuint>(remainingInstructions.Count);
+            var unmappedTargets = new HashSet<nuint>();
+            for (int x = 0; x < remainingInstructions.Count; x++)
+            {
+                uint offset = newOffsets[x];
+
+                // Iced reports no offset for an instruction it expanded into several (LOOP/JRCXZ that can't reach
+                // their target). The expansion starts where the previous instruction's copy ends.
+                if (offset == uint.MaxValue)
+                {
+                    if (x == 0)
+                        offset = 0;
+                    else if (newOffsets[x - 1] != uint.MaxValue)
+                        offset = newOffsets[x - 1] + (uint)DecodeLength(stub, newOffsets[x - 1], newOriginalPrologue);
+                }
+
+                if (offset != uint.MaxValue)
+                    stubTargets[(nuint)remainingInstructions[x].IP] = newOriginalPrologue + offset;
+                else
+                    unmappedTargets.Add((nuint)remainingInstructions[x].IP);
+            }
+
+            // Catch all return addresses in page range.
+            var pageRange = new AddressRange(initialSearchPointer, initialSearchPointer + searchLength);
+            var patches   = PatchJumpTargets(pageRange, originalJmpTarget, target =>
+            {
+                if (stubTargets.TryGetValue(target, out var newTarget))
+                    return newTarget;
+
+                // Leaving this jump alone would send it into the code the hook overwrites.
+                if (unmappedTargets.Contains(target))
+                    throw new HookException($"Reloaded.Hooks: Cannot redirect a jump back to {target:X} into the relocated copy of the code overwritten by the hook.");
+
+                return null;
+            });
+            AddPatches(patch.Patches, patches);
         }
 
-        internal List<Patch> PatchJumpTargets(AddressRange searchRange, nuint originalJmpTarget, AddressRange jumpTargetRange, nuint newOriginalPrologue)
+        /// <summary>
+        /// Encodes <paramref name="instructions"/> for execution at <paramref name="address"/>, followed by a jump to <paramref name="jumpTarget"/>.
+        /// </summary>
+        private byte[] EncodeStub(InstructionList instructions, nuint jumpTarget, nuint address, out uint[] newOffsets)
+        {
+            var block = new InstructionList(instructions);
+            block.Add(Instruction.CreateBranch(_is64Bit ? Code.Jmp_rel32_64 : Code.Jmp_rel32_32, jumpTarget));
+
+            var writer = new ByteListCodeWriter();
+            if (!BlockEncoder.TryEncode(_is64Bit ? 64 : 32, new InstructionBlock(writer, block, address), out var error, out var result, BlockEncoderOptions.ReturnNewInstructionOffsets))
+                throw new HookException($"Reloaded.Hooks: Failed to relocate code overwritten by the hook to {address:X}. Error: {error}");
+
+            newOffsets = result.NewInstructionOffsets;
+            return writer.Bytes.ToArray();
+        }
+
+        /// <summary>
+        /// Returns the length of the instruction at <paramref name="offset"/> in <paramref name="code"/>, which is located at <paramref name="codeAddress"/>.
+        /// </summary>
+        private int DecodeLength(byte[] code, uint offset, nuint codeAddress)
+        {
+            var reader  = new ByteArrayCodeReader(code, (int)offset, code.Length - (int)offset);
+            var decoder = Decoder.Create(_is64Bit ? 64 : 32, reader);
+            decoder.IP  = codeAddress + offset;
+            return decoder.Decode().Length;
+        }
+
+        /// <summary>
+        /// Adds patches to a list, leaving out any that overlap a patch already in it.
+        /// </summary>
+        private static void AddPatches(List<Patch> existing, List<Patch> newPatches)
+        {
+            foreach (var newPatch in newPatches)
+            {
+                bool overlaps = false;
+                foreach (var patch in existing)
+                {
+                    if (newPatch.Address < patch.Address + (nuint)patch.Length && patch.Address < newPatch.Address + (nuint)newPatch.Length)
+                    {
+                        overlaps = true;
+                        break;
+                    }
+                }
+
+                if (!overlaps)
+                    existing.Add(newPatch);
+            }
+        }
+
+        internal List<Patch> PatchJumpTargets(AddressRange searchRange, nuint originalJmpTarget, Func<nuint, nuint?> getNewTarget)
         {
             /*
                 On both modern Intel and AMD CPUs, the instruction decoder fetches instructions 16 bytes per cycle.
@@ -256,32 +384,33 @@ namespace Reloaded.Hooks.Internal
                 to take account either the code being aligned or unaligned.
 
                 This should fix e.g. the odd case of Steam Overlay hooks not being patched.
-                We only expect one jump in practically all cases so it's safe to end if a single jump is found.
+                A hook can jump back from more than one place, so all three areas are checked.
+                Patches that overlap one already found are left out.
             */
 
             // Case 1: Our jump target is part of an aligned 16 byte code frame.
             // Check 1 frame before + 3 frames ahead
-            if (TryCodeAlignmentRange(AddressRange.FromStartAndLength(originalJmpTarget / intelCodeAlignment * intelCodeAlignment, immediateAreaSize)))
-                return result;
+            TryCodeAlignmentRange(AddressRange.FromStartAndLength(originalJmpTarget / intelCodeAlignment * intelCodeAlignment, immediateAreaSize));
 
             // Case 2: Original code comes before jump target and is in the frame before.
             // Check 2 frame before + 0 frames ahead
-            if (TryCodeAlignmentRange(AddressRange.FromStartAndLength((originalJmpTarget / intelCodeAlignment * intelCodeAlignment) - intelCodeAlignment, intelCodeAlignment * 2)))
-                return result;
+            TryCodeAlignmentRange(AddressRange.FromStartAndLength((originalJmpTarget / intelCodeAlignment * intelCodeAlignment) - intelCodeAlignment, intelCodeAlignment * 2));
 
             // Case 3: Code is unaligned and original code comes right after the jump target.
             // 0 frames before + 2 frames ahead.
-            if (TryCodeAlignmentRange(AddressRange.FromStartAndLength(originalJmpTarget, intelCodeAlignment * 2)))
+            TryCodeAlignmentRange(AddressRange.FromStartAndLength(originalJmpTarget, intelCodeAlignment * 2));
+
+            if (result.Count > 0)
                 return result;
 
             // Case 4: Fall back to searching whole memory page.
             // This is successful 90% of the time, but sometimes fails due to code misalignment
             // (disassembler can interpret 00 as beginning of an instruction when it's padding).
-            var patchesForPage = PatchJumpTargets_Internal(searchRange, jumpTargetRange, newOriginalPrologue);
-            result.AddRange(patchesForPage);
+            // It is only used when the areas above found nothing, so a misdecoded page can't add patches next to real ones.
+            AddPatches(result, PatchJumpTargets_Internal(searchRange, getNewTarget));
             return result;
 
-            bool TryCodeAlignmentRange(AddressRange range)
+            void TryCodeAlignmentRange(AddressRange range)
             {
                 // Clamp to current memory page if the start/end cannot be read.
                 if (range.StartPointer < searchRange.StartPointer && Utilities.IsBadReadPtr(range.StartPointer.ToSigned()))
@@ -290,37 +419,43 @@ namespace Reloaded.Hooks.Internal
                 if (range.EndPointer > searchRange.EndPointer && Utilities.IsBadReadPtr(range.EndPointer.ToSigned()))
                     range.EndPointer = searchRange.EndPointer;
 
-                var patchesForImmediateArea = PatchJumpTargets_Internal(range, jumpTargetRange, newOriginalPrologue);
-                result.AddRange(patchesForImmediateArea);
-                return patchesForImmediateArea.Count > 0;
+                AddPatches(result, PatchJumpTargets_Internal(range, getNewTarget));
             }
         }
 
         /// <summary>
         /// Creates patch for a relative jump, if necessary.
         /// </summary>
-        private void PatchRelativeJump(Instruction instruction, ref AddressRange originalJmpTarget, nuint newJmpTarget, List<Patch> patches)
+        private void PatchRelativeJump(Instruction instruction, Func<nuint, nuint?> getNewTarget, List<Patch> patches)
         {
             nuint jumpTargetAddress = (nuint)GetJumpTarget(instruction);
-            if (originalJmpTarget.Contains(jumpTargetAddress))
-            {
-                byte[] relativeJumpBytes = Utilities.AssembleRelativeJump((nuint)instruction.IP, newJmpTarget, _is64Bit);
-                patches.Add(new Patch((nuint)instruction.IP, relativeJumpBytes));
-            }
+            if (getNewTarget(jumpTargetAddress) is nuint newJmpTarget)
+                AddRelativeJumpPatch(instruction, newJmpTarget, patches);
         }
 
         /// <summary>
         /// Creates patch for a RIP relative jump, if necessary.
         /// </summary>
-        private void PatchRIPRelativeJump(Instruction instruction, ref AddressRange originalJmpTarget, nuint newJmpTarget, List<Patch> patches)
+        private void PatchRIPRelativeJump(Instruction instruction, Func<nuint, nuint?> getNewTarget, List<Patch> patches)
         {
-            var jumpTargetAddress = GetRewriteRIPRelativeJumpTarget(instruction);
+            if (!TryGetRIPRelativeJumpTarget(instruction, out var jumpTargetAddress))
+                return;
 
-            if (originalJmpTarget.Contains(jumpTargetAddress))
+            // newJmpTarget is guaranteed to be in range.
+            // Relative jump uses less bytes, so using it is also safe.
+            if (getNewTarget(jumpTargetAddress) is nuint newJmpTarget)
+                AddRelativeJumpPatch(instruction, newJmpTarget, patches);
+        }
+
+        /// <summary>
+        /// Replaces a jump with a relative jump to a new target, if the relative jump fits in the bytes of the original instruction.
+        /// </summary>
+        private void AddRelativeJumpPatch(Instruction instruction, nuint newJmpTarget, List<Patch> patches)
+        {
+            // A longer jump (e.g. 5 byte jmp replacing a 2 byte jmp short) would overwrite the next instruction.
+            if (Utilities.TryEncodeRelativeJump((long)instruction.IP, (long)newJmpTarget, _is64Bit, out var relativeJumpBytes) &&
+                relativeJumpBytes.Length <= instruction.Length)
             {
-                // newJmpTarget is guaranteed to be in range.
-                // Relative jump uses less bytes, so using it is also safe.
-                byte[] relativeJumpBytes = Utilities.AssembleRelativeJump((nuint)instruction.IP, newJmpTarget, _is64Bit);
                 patches.Add(new Patch((nuint)instruction.IP, relativeJumpBytes));
             }
         }
@@ -328,17 +463,16 @@ namespace Reloaded.Hooks.Internal
         /// <summary>
         /// Creates patch for a push + return combo, if necessary.
         /// </summary>
-        private void PatchPushReturn(Instruction instruction, ref AddressRange originalJmpTarget, nuint newJmpTarget, List<Patch> patches)
+        private void PatchPushReturn(Instruction instruction, Func<nuint, nuint?> getNewTarget, List<Patch> patches)
         {
-            ulong jumpTargetAddress = GetPushReturnTarget(instruction);
+            nuint jumpTargetAddress = GetPushReturnTarget(instruction);
 
-            if (originalJmpTarget.Contains((nuint)jumpTargetAddress))
+            if (getNewTarget(jumpTargetAddress) is nuint newJmpTarget)
             {
                 // Push + Return & JMP Absolute use the same number of bytes in X86. but not in X64.
                 // We must create a new Push + Return to an absolute jump.
-                byte[] absoluteJump = Utilities.AssembleAbsoluteJump(newJmpTarget, _is64Bit);
-                var buffer = Utilities.FindOrCreateBufferInRange(absoluteJump.Length);
-                var absoluteJmpPointer = buffer.Add(absoluteJump);
+                // The absolute jump is placed below 2GB, which a push immediate can hold on x64.
+                var absoluteJmpPointer = Utilities.AddCode(Constants.MaxAbsJmpSize, 1, int.MaxValue, 4, _ => Utilities.AssembleAbsoluteJump(newJmpTarget, _is64Bit));
 
                 byte[] newPushReturn = Utilities.AssemblePushReturn(absoluteJmpPointer, _is64Bit);
                 patches.Add(new Patch((nuint)instruction.IP, newPushReturn));
@@ -356,20 +490,10 @@ namespace Reloaded.Hooks.Internal
             searchLength = 0;
 
             // Search in modules (if necessary).
-            if (_options.SearchInModules)
+            if (_options.SearchInModules && TryGetModule(searchPointer, out nuint moduleBase, out nuint moduleSize))
             {
-                // Cache the module list.
-                foreach (ProcessModule module in GetCachedModules())
-                {
-                    nuint minimumAddress = module.BaseAddress.ToUnsigned();
-                    nuint maximumAddress = module.BaseAddress.ToUnsigned() + (nuint)module.ModuleMemorySize;
-
-                    if (searchPointer >= minimumAddress && searchPointer <= maximumAddress)
-                    {
-                        searchPointer = minimumAddress;
-                        searchLength = (nuint)module.ModuleMemorySize;
-                    }
-                }
+                searchPointer = moduleBase;
+                searchLength  = moduleSize;
             }
 
             // If the search range is 0 (our address is not in a module),
@@ -379,27 +503,6 @@ namespace Reloaded.Hooks.Internal
                 searchLength = (nuint)Environment.SystemPageSize;
                 searchPointer -= searchPointer % searchLength;
             }
-        }
-
-        /// <summary>
-        /// Attempts to read out a number of bytes from unmanaged memory.
-        /// </summary>
-        /// <param name="address">Address to read from.</param>
-        /// <param name="size">The size of memory.</param>
-        private byte[] TryReadFromMemory(nuint address, int size)
-        {
-            byte[] memory;
-            try
-            {
-                memory = Utilities.ReadRaw(address, size);
-            }
-            catch (Exception)
-            {
-                /* Ignore exception, and only take 2nd one. */
-                memory = Utilities.SafeReadRaw(address, size);
-            }
-
-            return memory;
         }
 
         /* Condition check methods for class. */
@@ -420,7 +523,8 @@ namespace Reloaded.Hooks.Internal
             return instruction.Mnemonic == Mnemonic.Push &&
                    instruction.OpCount >= 1 &&
                    instruction.Op0Kind is OpKind.Immediate32 or OpKind.Immediate32to64 && // Does not support 64bit immediates.
-                   nextInstruction.Mnemonic == Mnemonic.Ret;
+                   nextInstruction.Mnemonic == Mnemonic.Ret &&
+                   nextInstruction.OpCount == 0; // `ret imm16` also pops arguments, so it is not a plain jump.
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -438,28 +542,32 @@ namespace Reloaded.Hooks.Internal
             if (!_options.VerifyJumpTargetsModule)
                 return false;
 
-            foreach (ProcessModule module in GetCachedModules())
-            {
-                var range = new AddressRange(module.BaseAddress.ToUnsigned(), (module.BaseAddress + module.ModuleMemorySize).ToUnsigned());
-                if (range.Contains(source) && range.Contains(target))
-                    return true;
-            }
-
-            return false;
+            return TryGetModule(source, out nuint sourceModule, out _) &&
+                   TryGetModule(target, out nuint targetModule, out _) &&
+                   sourceModule == targetModule;
         }
 
         /// <summary>
-        /// Grabs a cached copy of the module list.
+        /// Finds the loaded module containing an address.
         /// </summary>
-        private ProcessModule[] GetCachedModules()
+        /// <remarks>
+        ///     Asks the loader directly instead of listing every module of the process, so each call is cheap and sees modules loaded since the last call.
+        /// </remarks>
+        private static bool TryGetModule(nuint address, out nuint moduleBase, out nuint moduleSize)
         {
-            if (_modules != null)
-                return _modules;
+            moduleBase = 0;
+            moduleSize = 0;
 
-            var modules = Process.GetCurrentProcess().Modules;
-            _modules = new ProcessModule[modules.Count];
-            modules.CopyTo(_modules, 0);
-            return _modules;
+            const uint flags = Native.GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | Native.GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+            if (!Native.GetModuleHandleExW(flags, address.ToSigned(), out var module) || module == IntPtr.Zero)
+                return false;
+
+            if (!Native.K32GetModuleInformation(Native.GetCurrentProcess(), module, out var info, (uint)Marshal.SizeOf<Native.MODULEINFO>()))
+                return false;
+
+            moduleBase = info.lpBaseOfDll.ToUnsigned();
+            moduleSize = info.SizeOfImage;
+            return true;
         }
 
         /* Other Utility Functions */
@@ -518,5 +626,31 @@ namespace Reloaded.Hooks.Internal
         /// </summary>
         /// <param name="instruction">The instruction.</param>
         private static nuint PC(Instruction instruction) => (nuint)instruction.IP + (nuint)instruction.Length;
+
+        /// <summary>
+        /// Reads code straight from memory. The caller must check the memory is readable.
+        /// </summary>
+        private sealed unsafe class PointerCodeReader : CodeReader
+        {
+            private byte* _current;
+            private readonly byte* _end;
+
+            public PointerCodeReader(byte* start, int length)
+            {
+                _current = start;
+                _end     = start + length;
+            }
+
+            public override int ReadByte() => _current < _end ? *_current++ : -1;
+        }
+
+        /// <summary>
+        /// Collects the bytes written by Iced.
+        /// </summary>
+        private sealed class ByteListCodeWriter : CodeWriter
+        {
+            public readonly List<byte> Bytes = new List<byte>();
+            public override void WriteByte(byte value) => Bytes.Add(value);
+        }
     }
 }

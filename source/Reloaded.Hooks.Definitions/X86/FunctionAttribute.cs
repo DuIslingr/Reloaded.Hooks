@@ -147,7 +147,7 @@ namespace Reloaded.Hooks.Definitions.X86
                 case CallingConventions.Fastcall:
                     SourceRegisters = new []{ Register.ecx, Register.edx };
                     ReturnRegister = Register.eax;
-                    Cleanup = StackCleanup.Caller;
+                    Cleanup = StackCleanup.Callee; // The called function pops stack arguments (MSVC and GCC fastcall).
                     CalleeSavedRegisters = DefaultSavedRegisters;
                     break;
 
@@ -238,6 +238,7 @@ namespace Reloaded.Hooks.Definitions.X86
                 return false;
             
             return functionAttribute.Cleanup == Cleanup &&
+                   functionAttribute.ReservedStackSpace == ReservedStackSpace &&
                    functionAttribute.ReturnRegister == ReturnRegister &&
                    functionAttribute.SourceRegisters.SequenceEqual(SourceRegisters) &&
                    functionAttribute.CalleeSavedRegisters.SequenceEqual(CalleeSavedRegisters);
@@ -253,6 +254,7 @@ namespace Reloaded.Hooks.Definitions.X86
             
             initialHash = (initialHash * 7) + (int)ReturnRegister;
             initialHash = (initialHash * 7) + (int)Cleanup;
+            initialHash = (initialHash * 7) + ReservedStackSpace;
 
             foreach (Register register in CalleeSavedRegisters)
                 initialHash = (initialHash * 7) + (int)register;

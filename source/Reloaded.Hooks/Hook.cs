@@ -121,7 +121,9 @@ namespace Reloaded.Hooks
             nuint hookEndAddress = functionAddress + (nuint)minHookLength;
 
             /* Second wave of patching. */
-            var icedPatcher = new IcedPatcher(_is64Bit, functionPatch.NewFunction.ToArray(), functionAddress);
+            // Pass the decoded instructions rather than the bytes: rewritten jumps can change size,
+            // and the instructions keep their original addresses for Iced to relocate from.
+            var icedPatcher = new IcedPatcher(_is64Bit, functionPatch.NewInstructions, functionAddress);
 
             /* Create Hook instance. */
             OriginalFunctionAddress = icedPatcher.ToMemoryBuffer(hookEndAddress).ToSigned();
